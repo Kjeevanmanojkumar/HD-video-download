@@ -16,35 +16,74 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
       - name: Configure Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: 'true'
+          log-accepted-android-sdk-licenses: 'false'
+          packages: ''
 
-      - name: Accept Android SDK Licenses and Install Platform 36
+      - name: Install Android SDK Platform 36.1 and Build Tools
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" "platform-tools"
+          SDKMANAGER_BIN="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER_BIN" ]; then
+            SDKMANAGER_BIN="$(command -v sdkmanager)"
+          fi
+          echo "Using sdkmanager: $SDKMANAGER_BIN"
+          yes | "$SDKMANAGER_BIN" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER_BIN" --install "cmdline-tools;latest" "platform-tools"
+          LATEST_SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$LATEST_SDKMANAGER" ]; then
+            SDKMANAGER_BIN="$LATEST_SDKMANAGER"
+          fi
+          yes | "$SDKMANAGER_BIN" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER_BIN" --install "platforms;android-36.1" "platforms;android-36" "build-tools;36.0.0"
+          ls -la "${ANDROID_HOME}/platforms"
+          if [ ! -d "${ANDROID_HOME}/platforms/android-36.1" ]; then
+            echo "ERROR: Android SDK Platform 36.1 was not installed."
+            exit 1
+          fi
 
       - name: Setup Gradle Cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
-      - name: Grant Execution Permission to Gradle Wrapper
-        run: chmod +x gradlew
+      - name: Verify Gradle Wrapper and Permissions
+        run: |
+          for required_file in gradlew gradlew.bat gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties; do
+            if [ ! -f "$required_file" ]; then
+              echo "ERROR: Missing required Gradle wrapper file: $required_file"
+              exit 1
+            fi
+          done
+          chmod +x gradlew
+          ./gradlew --no-daemon --version
 
-      - name: Prepare Signing Keystore (Production Secrets or Debug Fallback)
+      - name: Prepare Debug and Optional Release Signing Keystores
         id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
             echo "mode=release" >> "$GITHUB_OUTPUT"
@@ -52,29 +91,19 @@ jobs:
             echo "release_label=Production signed release" >> "$GITHUB_OUTPUT"
             echo "Production signing keystore configured from GitHub Secrets."
           else
-            if [ ! -f debug.keystore ]; then
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
             echo "mode=debug" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
-            echo "release_label=Pre-release debug-signed build for personal testing" >> "$GITHUB_OUTPUT"
-            echo "Production signing secrets not configured; using Android debug signing (pre-release)."
+            echo "release_label=Debug-signed build (no production signing secrets configured)" >> "$GITHUB_OUTPUT"
+            echo "Using generated debug.keystore for debug signing."
           fi
 
       - name: Run Unit Tests
-        run: ./gradlew --no-daemon testDebugUnitTest
+        run: ./gradlew --no-daemon testDebugUnitTest --stacktrace
 
       - name: Collect Test Results Summary
         id: test_summary
         if: always()
+        shell: bash
         run: |
           python3 - <<'PY'
           import glob, os, xml.etree.ElementTree as ET
@@ -87,10 +116,10 @@ jobs:
               skipped += int(root.attrib.get("skipped", 0))
           passed = total - failures - errors - skipped
           summary = f"{passed}/{total} passed (failures: {failures}, errors: {errors}, skipped: {skipped})"
+          print("Test summary:", summary)
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"summary={summary}\n")
           PY
-        shell: bash
 
       - name: Build Android APK
         env:
@@ -98,12 +127,11 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          ./gradlew --no-daemon assembleDebug --stacktrace
+          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
           if [ "${{ steps.signing.outputs.mode }}" = "release" ]; then
-            ./gradlew --no-daemon assembleRelease
+            ./gradlew --no-daemon assembleRelease --stacktrace
             APK_SRC="app/build/outputs/apk/release/app-release.apk"
-          else
-            ./gradlew --no-daemon assembleDebug
-            APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
           fi
           if [ ! -f "$APK_SRC" ]; then
             echo "ERROR: Expected APK not found at $APK_SRC"
@@ -118,20 +146,25 @@ jobs:
           APK="release-artifacts/Universal-HD-Video-Downloader-Pro.apk"
           APKSIGNER="${ANDROID_HOME}/build-tools/36.0.0/apksigner"
           if [ ! -x "$APKSIGNER" ]; then
-            APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)
+            APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          fi
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "ERROR: apksigner executable not found under ${ANDROID_HOME}/build-tools"
+            exit 1
           fi
           "$APKSIGNER" verify --verbose "$APK"
-          sha256sum "$APK" > "${APK}.sha256"
-          SHA256_VAL=$(cut -d ' ' -f 1 "${APK}.sha256")
-          SIZE_MB=$(du -h "$APK" | cut -f1)
+          (cd release-artifacts && sha256sum Universal-HD-Video-Downloader-Pro.apk > Universal-HD-Video-Downloader-Pro.apk.sha256)
+          SHA256_VAL="$(cut -d ' ' -f 1 release-artifacts/Universal-HD-Video-Downloader-Pro.apk.sha256)"
+          SIZE_MB="$(du -h "$APK" | cut -f1)"
           echo "sha256=$SHA256_VAL" >> "$GITHUB_OUTPUT"
           echo "size=$SIZE_MB" >> "$GITHUB_OUTPUT"
-          cat "${APK}.sha256"
+          cat release-artifacts/Universal-HD-Video-Downloader-Pro.apk.sha256
 
       - name: Upload APK as GitHub Actions Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Universal-HD-Video-Downloader-Pro-APK
+          if-no-files-found: error
           path: |
             release-artifacts/Universal-HD-Video-Downloader-Pro.apk
             release-artifacts/Universal-HD-Video-Downloader-Pro.apk.sha256
@@ -141,13 +174,14 @@ jobs:
         run: rm -f my-upload-key.jks debug.keystore
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: v1.0.0-${{ steps.signing.outputs.mode }}.${{ github.run_number }}-${{ github.run_attempt }}
           name: Universal HD Video Downloader Pro v1.0.0 (${{ steps.signing.outputs.mode }} #${{ github.run_number }})
           prerelease: ${{ steps.signing.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
           files: |
             release-artifacts/Universal-HD-Video-Downloader-Pro.apk
             release-artifacts/Universal-HD-Video-Downloader-Pro.apk.sha256
@@ -159,7 +193,7 @@ jobs:
             - **Source Commit**: `${{ github.sha }}`
             - **APK Size**: `${{ steps.verify_apk.outputs.size }}`
             - **SHA-256**: `${{ steps.verify_apk.outputs.sha256 }}`
-            - **Android Compatibility**: Android 7.0+ (API 24) through Android 16 (API 36), universal ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`)
+            - **Android Compatibility**: Android 7.0+ (API 24) through Android 16 (API 36.1), universal ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`)
             - **Automated Unit Test Results**: `${{ steps.test_summary.outputs.summary }}`
 
             ### Known Limitations
