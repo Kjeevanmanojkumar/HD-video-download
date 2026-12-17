@@ -1,0 +1,6 @@
+{
+  "name": "HD Video Pro",
+  "description": "Universal HD Video Downloader Pro with multi-threaded downloading, batch 10,000-URL queue, TeraBox & DiskWala adapters, media validation, and Media3 player.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
