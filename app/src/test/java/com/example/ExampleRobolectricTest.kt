@@ -2,9 +2,11 @@ package com.example
 
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.db.AppDatabase
 import com.example.data.db.DownloadTaskEntity
@@ -54,6 +56,7 @@ class ExampleRobolectricTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("downloader_url_input").assertIsDisplayed()
         composeRule.onNodeWithTag("add_and_download_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("downloader_list").performScrollToNode(hasTestTag("start_all_button"))
         composeRule.onNodeWithTag("start_all_button").assertIsDisplayed()
         composeRule.onNodeWithTag("pause_all_button").assertIsDisplayed()
         composeRule.onNodeWithTag("start_all_button").performClick()
